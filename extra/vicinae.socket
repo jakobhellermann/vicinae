@@ -1,0 +1,10 @@
+[Unit]
+Description=Vicinae Launcher Daemon Socket
+Documentation=https://docs.vicinae.com
+
+[Socket]
+ListenStream=%t/vicinae/vicinae.sock
+SocketMode=0600
+
+[Install]
+WantedBy=sockets.target

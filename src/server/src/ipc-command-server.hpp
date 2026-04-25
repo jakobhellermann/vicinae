@@ -43,6 +43,10 @@ class IpcCommandServer : public QObject {
 public:
   IpcCommandServer(ApplicationContext *ctx, QObject *parent = nullptr);
   bool start(const std::filesystem::path &localPath);
+  // Adopt a Unix-domain socket file descriptor that is already listening,
+  // typically passed in by systemd via socket activation (LISTEN_FDS).
+  // Ownership of the fd transfers to QLocalServer.
+  bool startFromFd(int fd);
 
 private:
   void processFrame(QLocalSocket *conn, QByteArrayView frame);

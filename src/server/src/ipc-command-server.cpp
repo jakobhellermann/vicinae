@@ -266,3 +266,17 @@ bool IpcCommandServer::start(const std::filesystem::path &localPath) {
 
   return true;
 }
+
+bool IpcCommandServer::startFromFd(int fd) {
+  if (!m_server.listen(static_cast<qintptr>(fd))) {
+    qWarning() << "CommandServer failed to adopt inherited fd" << fd << ":" << m_server.errorString();
+    return false;
+  }
+
+  connect(&m_server, &QLocalServer::newConnection, this, &IpcCommandServer::handleConnection);
+
+  qInfo() << "Server started from inherited socket fd" << fd
+          << "(socket activation), full server name:" << m_server.fullServerName();
+
+  return true;
+}

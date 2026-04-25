@@ -43,14 +43,80 @@
 #include "qml/launcher-window.hpp"
 #include "utils.hpp"
 #include "vicinae.hpp"
+#include <charconv>
+#include <fcntl.h>
 #include <filesystem>
+#include <optional>
 #include <QGuiApplication>
 #include <QQuickWindow>
 #include <QString>
 #include <qlockfile.h>
 #include <qlogging.h>
 #include <QtQuickControls2/QQuickStyle>
+#include <string_view>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
 #include "server.hpp"
+
+namespace {
+
+// First fd that systemd hands to a socket-activated service.
+constexpr int kSdListenFdsStart = 3;
+
+// Detect a socket inherited from systemd via the sd_listen_fds protocol:
+// https://www.freedesktop.org/software/systemd/man/latest/sd_listen_fds.html
+//
+// Returns the fd to adopt, or std::nullopt if we were not socket-activated.
+// On success the LISTEN_* env vars are unset so they do not propagate to
+// child processes (extensions, helpers) which would otherwise get confused
+// by inherited fds they did not expect.
+std::optional<int> takeActivatedSocket() {
+  const char *pidEnv = std::getenv("LISTEN_PID");
+  const char *fdsEnv = std::getenv("LISTEN_FDS");
+  if (!pidEnv || !fdsEnv) return std::nullopt;
+
+  auto parseInt = [](std::string_view s) -> std::optional<long> {
+    long out = 0;
+    auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), out);
+    if (ec != std::errc{} || ptr != s.data() + s.size()) return std::nullopt;
+    return out;
+  };
+
+  auto pid = parseInt(pidEnv);
+  auto fds = parseInt(fdsEnv);
+  // LISTEN_PID guards against leaked env vars surviving an unrelated exec.
+  if (!pid || !fds || *pid != ::getpid() || *fds < 1) return std::nullopt;
+  if (*fds > 1) { qWarning() << "LISTEN_FDS=" << *fds << ", expected 1; using only the first fd"; }
+
+  // Sanity-check: must be a listening AF_UNIX stream socket. If anything
+  // looks off, fall back to binding the path ourselves.
+  int fd = kSdListenFdsStart;
+  int type = 0;
+  socklen_t len = sizeof(type);
+  if (::getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &len) != 0 || type != SOCK_STREAM) {
+    qWarning() << "inherited fd" << fd << "is not a SOCK_STREAM socket; ignoring";
+    return std::nullopt;
+  }
+  int accepting = 0;
+  len = sizeof(accepting);
+  if (::getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &accepting, &len) != 0 || !accepting) {
+    qWarning() << "inherited fd" << fd << "is not in listening state; ignoring";
+    return std::nullopt;
+  }
+
+  ::unsetenv("LISTEN_PID");
+  ::unsetenv("LISTEN_FDS");
+  ::unsetenv("LISTEN_FDNAMES");
+
+  // systemd sets FD_CLOEXEC on activated fds since v240, but be defensive.
+  int flags = ::fcntl(fd, F_GETFD);
+  if (flags >= 0) ::fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
+
+  return fd;
+}
+
+} // namespace
 
 static void applyTextRenderingMode(const config::FontConfig &fontConfig) {
   if (fontConfig.rendering == "qt") {
@@ -217,7 +283,11 @@ int startServer(const ServerLaunchOptions &launchOpts) {
 
   IpcCommandServer commandServer(&ctx);
 
-  commandServer.start(Omnicast::commandSocketPath());
+  if (auto activatedFd = takeActivatedSocket()) {
+    commandServer.startFromFd(*activatedFd);
+  } else {
+    commandServer.start(Omnicast::commandSocketPath());
+  }
 
 #ifdef ENABLE_PREVIEW_FEATURES
   ctx.services->snippetService()->start();
